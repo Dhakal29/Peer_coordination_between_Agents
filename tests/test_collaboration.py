@@ -1,15 +1,38 @@
+import json
 import unittest
 from unittest.mock import patch
 
 from google.adk.models.google_llm import Gemini
+from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-from my_agent.agent import is_farewell, root_agent
+from my_agent.agent import customer_agent, sales_agent, coordinator_agent, is_farewell, root_agent
+
+
+def scenario_brief(product):
+    return json.dumps({
+        'product_facts': [f'Product: {product}'],
+        'unknowns': ['Materials and returns not supplied'],
+        'customer_profile': {
+            'situation': 'PRIVATE_BUYER_CONTEXT',
+            'budget': 'unknown',
+            'urgency': 'none',
+            'trust_level': 'low',
+            'purchase_requirements': ['Evidence of quality'],
+        },
+        'sales_objective': 'PRIVATE_SELLER_OBJECTIVE',
+    })
 
 
 class CollaborationTest(unittest.IsolatedAsyncioTestCase):
+    def test_customer_uses_openai_and_sales_uses_gemini(self):
+        self.assertIsInstance(customer_agent.model, LiteLlm)
+        self.assertEqual(customer_agent.model.model, 'openai/gpt-6.2-sol')
+        self.assertIsInstance(sales_agent.model, Gemini)
+        self.assertIsInstance(coordinator_agent.model, Gemini)
+
     async def test_stops_on_sales_agreement_or_mutual_goodbye(self):
         cases = [
             (['Sales: What matters to you?',
@@ -26,7 +49,7 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
                 session = await runner.session_service.create_session(
                     app_name='my_agent', user_id='test'
                 )
-                replies = ['Coordinator: Discuss a jacket.'] + dialogue
+                replies = [scenario_brief('jacket')] + dialogue
                 calls = []
 
                 async def fake_generate(model, llm_request, stream=False):
@@ -38,7 +61,7 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
                     ))
 
                 visible = []
-                with patch.object(Gemini, 'generate_content_async', fake_generate):
+                with patch.object(Gemini, 'generate_content_async', fake_generate), patch.object(LiteLlm, 'generate_content_async', fake_generate):
                     async for event in runner.run_async(
                         user_id='test', session_id=session.id,
                         new_message=types.Content(role='user', parts=[types.Part(text='Sell a jacket.')]),
@@ -72,7 +95,7 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         # Reuse the session to verify a new command replaces the previous brief.
         for scenario, exchanges, decision in (('laptop', 2, 'BUY'), ('phone', 4, 'DEFER')):
             expected_authors = ['coordinator_agent'] + ['sales_agent', 'customer_agent'] * exchanges
-            replies = [f'Coordinator: Discuss a {scenario}.'] + [
+            replies = [scenario_brief(scenario)] + [
                 f'{"Sales" if i % 2 == 0 else "Customer"}: {scenario} turn {i}'
                 for i in range(exchanges * 2)
             ]
@@ -95,15 +118,26 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(scenario, history)
                     self.assertFalse((await runner.session_service.get_session(app_name='my_agent', user_id='test', session_id=session.id)).state['conversation_complete'])
                 else:
-                    self.assertIn(replies[0], instructions)
-                    self.assertIn(replies[index - 1], history)
+                    self.assertIn(f'Product: {scenario}', instructions)
+                    # Raw user commands and the coordinator brief are not history.
+                    self.assertNotIn(replies[0], history)
+                    self.assertNotIn(f'Have the agents discuss a {scenario}.', history)
+                    if index > 1:
+                        self.assertIn(json.dumps(replies[index - 1])[1:-1], instructions)
+                    combined = instructions + history
+                    if index % 2 == 0:  # customer
+                        self.assertIn('PRIVATE_BUYER_CONTEXT', instructions)
+                        self.assertNotIn('PRIVATE_SELLER_OBJECTIVE', combined)
+                    else:  # sales
+                        self.assertIn('PRIVATE_SELLER_OBJECTIVE', instructions)
+                        self.assertNotIn('PRIVATE_BUYER_CONTEXT', combined)
                 requests.append(llm_request)
                 yield LlmResponse(content=types.Content(
                     role='model', parts=[types.Part(text=replies[index])]
                 ))
 
             visible = []
-            with patch.object(Gemini, 'generate_content_async', fake_generate):
+            with patch.object(Gemini, 'generate_content_async', fake_generate), patch.object(LiteLlm, 'generate_content_async', fake_generate):
                 async for event in runner.run_async(
                     user_id='test', session_id=session.id,
                     new_message=types.Content(role='user', parts=[
@@ -120,7 +154,8 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
             saved = await runner.session_service.get_session(
                 app_name='my_agent', user_id='test', session_id=session.id
             )
-            self.assertEqual(saved.state['conversation_brief'], replies[0])
+            self.assertEqual(saved.state['conversation_brief'], json.loads(replies[0]))
+            self.assertEqual([turn['text'] for turn in saved.state['public_dialogue']], replies[1:])
             self.assertEqual(saved.state['customer_message'], replies[-1])
             self.assertEqual(saved.state['sales_message'], replies[-2])
             self.assertTrue(saved.state['conversation_complete'])

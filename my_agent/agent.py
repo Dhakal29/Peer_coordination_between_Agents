@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from time import perf_counter
@@ -5,7 +6,9 @@ from time import perf_counter
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents import LoopAgent, SequentialAgent
 from google.adk.models.google_llm import Gemini
+from google.adk.models.lite_llm import LiteLlm
 from google.genai import types
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +17,8 @@ def reset_conversation(callback_context):
     for key in ('customer_message', 'sales_message', 'conversation_outcome'):
         callback_context.state[key] = ''
     callback_context.state['conversation_complete'] = False
+    callback_context.state['public_dialogue'] = []
+    callback_context.state['conversation_brief'] = {}
 
 
 def is_farewell(message):
@@ -34,6 +39,14 @@ def is_farewell(message):
 
 def stop_when_agreed(callback_context):
     """Check agreement after either peer, before another reply can overwrite it."""
+    key = 'customer_message' if callback_context.agent_name == 'customer_agent' else 'sales_message'
+    message = callback_context.state.get(key, '')
+    if message:
+        callback_context.state['public_dialogue'] = [
+            *callback_context.state.get('public_dialogue', []),
+            {'speaker': callback_context.agent_name, 'text': message},
+        ]
+
     def outcome(message):
         match = re.search(r'(?:^|\n)Decision: (BUY|DEFER|DECLINE)\s*$', message)
         return match.group(1) if match else None
@@ -72,6 +85,26 @@ class TimedGemini(Gemini):
             )
 
 
+class TimedOpenAI(LiteLlm):
+    """Measure customer model calls, including provider retries."""
+
+    async def generate_content_async(self, llm_request, stream=False):
+        started = perf_counter()
+        outcome = 'failed or cancelled'
+        try:
+            async for response in super().generate_content_async(
+                llm_request, stream=stream
+            ):
+                yield response
+            outcome = 'completed'
+        finally:
+            elapsed = perf_counter() - started
+            logger.info(
+                'Model %s %s: %.3f seconds (%.0f ms), including retries',
+                self.model, outcome, elapsed, elapsed * 1000,
+            )
+
+
 def create_model():
     return TimedGemini(
         model='gemini-2.5-flash',
@@ -83,50 +116,27 @@ def create_model():
     )
 
 
-coordinator_agent = Agent(
-    model=create_model(),
-    name='coordinator_agent',
-    description='Turns the user request into instructions for the customer and sales agents.',
-    instruction='''You coordinate a simulated conversation between a customer
-and a sales agent. Read the user's latest input and produce a short conversation
-brief for both agents. Specify the product or service, customer needs, budget,
-constraints, sales objective, and any facts the user supplied. Distinguish user
-claims from established facts. Do not endorse unsupported medical claims.
-Clearly label assumptions. Do not invent prices, stock, guarantees, or evidence
-unless the user explicitly requests fictional commercial details.
-Include a consistent customer profile: motivation, spending limit, purchase
-urgency, trust level, and 2-3 concrete requirements that must be met before
-buying. Use supplied persona details; otherwise label these as simulation
-assumptions. Default to a cautious buyer with no urgency and low initial trust.
-Give the customer permission to walk away. Never instruct them to become
-convinced or buy merely because this is a sales exercise.
-If the user asks to continue, incorporate the previous conversation; otherwise
-start a fresh scenario based on the latest input.
-Tell the sales agent to start with a tailored pitch and work toward a purchase.
-Both agents respond directly to each other without a turn limit until they
-mutually agree to buy, defer, or decline. A purchase is the sales goal,
-not a predetermined customer answer. If the request
-does not specify a scenario, choose a simple example and state your assumptions.
-Begin with "Coordinator:". Give the brief only; do not write either agent's
-dialogue, ask the user to play a role, or claim external actions were performed.
-''',
-    output_key='conversation_brief',
-    before_agent_callback=reset_conversation,
-    disallow_transfer_to_parent=True,
-    disallow_transfer_to_peers=True,
-)
+class CustomerProfile(BaseModel):
+    situation: str
+    budget: str
+    urgency: str
+    trust_level: str
+    purchase_requirements: list[str]
 
 
-customer_agent = Agent(
-    model=create_model(),
-    name='customer_agent',
-    description='Simulates a cautious buyer who evaluates evidence and can walk away.',
-    instruction='''Job: Play an independent, cautious customer deciding whether this product
+class ScenarioBrief(BaseModel):
+    product_facts: list[str]
+    unknowns: list[str]
+    customer_profile: CustomerProfile
+    sales_objective: str
+
+
+CUSTOMER_POLICY = '''Job: Play an independent, cautious customer deciding whether this product
 fits your needs. The salesperson's target is not your obligation.
 
 Source of truth: Use the customer profile and supplied product information in
 this brief, plus the dialogue after it. Marketing claims are not verified facts.
-{conversation_brief}
+{role_context}
 
 Voice: Begin "Customer:". Use natural, plain language, at most 60 words and one
 question per reply. Match the requested language. Avoid automatic praise.
@@ -154,24 +164,16 @@ ready to conclude, put exactly "Decision: BUY", "Decision: DEFER", or
 conclusion, confirm it only if you actually agree; otherwise continue discussing
 or propose your own decision. BUY requires support for your original buying
 requirements. There is no turn limit or deadline forcing a decision.
-''',
-    output_key='customer_message',
-    after_agent_callback=stop_when_agreed,
-    disallow_transfer_to_parent=True,
-    disallow_transfer_to_peers=True,
-)
+'''
 
-sales_agent = Agent(
-    model=create_model(),
-    name='sales_agent',
-    description='Helps the simulated customer find a suitable product or service.',
-    instruction='''Job: Play the sales agent. Earn a purchase through relevant,
+
+SALES_POLICY = '''Job: Play the sales agent. Earn a purchase through relevant,
 truthful persuasion and objection handling; the customer may decline.
 
 Source of truth: Use supplied product facts in the brief and current dialogue.
 Prices, stock, policies, and evidence belong in supplied knowledge, not invented
 answers. User marketing claims are not established medical evidence.
-{conversation_brief}
+{role_context}
 
 Voice: Begin "Sales:". Use plain language, at most 60 words and one question per
 reply. Match the requested language. Avoid pressure and repetitive pitches.
@@ -200,7 +202,90 @@ business. If medical suitability, interactions, or treatment questions arise,
 explain the limits and recommend a qualified clinician. No lookup or handover
 tool is connected: state that confirmation or review is needed without claiming
 to contact anyone or promising a response time. Accept deferral or refusal.
+'''
+
+
+def role_context(context, role):
+    brief = ScenarioBrief.model_validate(context.state['conversation_brief'])
+    data = {
+        'product_facts': brief.product_facts,
+        'unknowns': brief.unknowns,
+        'dialogue': context.state.get('public_dialogue', []),
+    }
+    if role == 'customer':
+        data['your_profile'] = brief.customer_profile.model_dump()
+    else:
+        data['your_objective'] = brief.sales_objective
+    return json.dumps(data, ensure_ascii=False)
+
+
+def customer_instructions(context):
+    return CUSTOMER_POLICY.replace('{role_context}', role_context(context, 'customer'))
+
+
+def sales_instructions(context):
+    return SALES_POLICY.replace('{role_context}', role_context(context, 'sales'))
+
+
+def restrict_peer_context(callback_context, llm_request):
+    """Exclude raw user commands and coordinator events injected by ADK."""
+    llm_request.contents = [types.Content(
+        role='user',
+        parts=[types.Part(text=(
+            'Respond as your assigned role using your role context and the '
+            'public dialogue in your system instruction.'
+        ))],
+    )]
+
+
+coordinator_agent = Agent(
+    model=create_model(),
+    name='coordinator_agent',
+    description='Turns the user request into instructions for the customer and sales agents.',
+    instruction='''Read the latest user request and produce a structured ScenarioBrief.
+Separate supplied product information, missing facts, customer profile, and the
+sales objective. Product facts contain only information actually provided by
+the user or explicitly supplied knowledge; label user claims as unverified.
+Never infer premium materials, quality, comfort, scarcity, certifications, or
+craftsmanship from a high price. Put unspecified details in unknowns.
+Do not interpret the item's price as the customer's budget. An unspecified
+budget is "unknown". Do not invent product evidence or policies.
+Use supplied buyer traits; otherwise mark persona traits as simulation assumptions:
+low initial trust, no urgency, and 2-3 relevant purchase requirements. The profile
+contains buyer circumstances and preferences only, never instructions to buy,
+be persuaded, agree with the seller, or achieve the sales goal. Do not prescribe
+the outcome of the conversation. Put persuasion goals only in sales_objective.
+If the user asks to continue, consider earlier dialogue; otherwise start fresh.
+Return only the schema fields. Do not write either agent's dialogue.
 ''',
+    output_schema=ScenarioBrief,
+    output_key='conversation_brief',
+    before_agent_callback=reset_conversation,
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)
+
+
+customer_agent = Agent(
+    model=TimedOpenAI(model='openai/gpt-6.2-sol'),
+    name='customer_agent',
+    description='Simulates a cautious buyer who evaluates evidence and can walk away.',
+    instruction=customer_instructions,
+    include_contents='none',
+    before_model_callback=restrict_peer_context,
+    output_key='customer_message',
+    after_agent_callback=stop_when_agreed,
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)
+
+sales_agent = Agent(
+    model=create_model(),
+    name='sales_agent',
+    description='Helps the simulated customer find a suitable product or service.',
+    instruction=sales_instructions,
+    include_contents='none',
+    before_model_callback=restrict_peer_context,
     output_key='sales_message',
     after_agent_callback=stop_when_agreed,
     disallow_transfer_to_parent=True,
