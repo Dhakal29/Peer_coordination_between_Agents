@@ -109,11 +109,10 @@ Start a new session after changing prompts or model configuration.
 For example:
 
 ```text
-Have the sales agent offer a wool jacket priced at $299.
-The customer needs a winter jacket, has a $350 budget, and is cautious about quality.
-Supplied product information: 100% wool outer fabric, polyester lining,
-dry-clean only, and a 14-day return policy for unworn items.
-Do not assume other product features or guarantees.
+Have the sales agent offer the Wool Jacket, product P002, from the catalog.
+The customer needs size M, has a $145 budget, and wants to negotiate a better price.
+The customer should ask the price, propose a concrete offer, and decide independently.
+Do not invent fabric specifications, stock, or return policies.
 ```
 
 Supply actual product details when available. Separate the product price from
@@ -129,9 +128,112 @@ ADK displays:
 4. Further alternating replies until an agreed outcome or cancellation.
 
 You provide the scenario; you do not have to answer on behalf of the customer.
-There is currently **no product database, search tool, payment tool, or real
-human handover integration**. The salesperson cannot verify missing information
-outside the supplied scenario. No real purchase or referral is performed.
+Sales has tools to search and read the local CSV catalog and check price offers.
+There is no SQL database, payment tool, live stock system, or human handover
+integration. Missing catalog information remains unknown. No real purchase or
+referral is performed.
+
+### Product lookup and negotiation
+
+The file [products.txt](products.txt) contains fictional testing products in CSV
+format: product ID, name, category, USD price, and listed sizes. Shoe sizes are
+US men's sizes; jeans sizes specify waist inches. Listed sizes do not establish
+real-time stock quantities. Edit this file to change products and prices; tools
+read it again on every call, with a path independent of the working directory.
+
+Only sales receives these ADK function tools:
+
+| Tool | Behavior |
+| --- | --- |
+| `search_products(query)` | Search by ID, product name, or category; an empty query lists all products |
+| `get_product_details(product_id)` | Read the current price and sizes and identify missing product facts |
+| `evaluate_price_offer(product_id, offered_price_usd, size)` | Accept an allowed offer or calculate an authorized counteroffer |
+
+For product questions, sales is instructed to look up the catalog before
+answering. Catalog prices and sizes take precedence over conflicting scenario
+claims. Requests for missing evidence or policies do not cause invented answers.
+The customer can ask about price, make a USD offer, respond to the counteroffer,
+and decline if price or other requirements are not satisfied.
+
+[negotiation_policy.json](negotiation_policy.json) defines the fictional store's
+maximum allowed discount for testing:
+
+```json
+{
+  "max_discount_percent": "10"
+}
+```
+
+**10% is an example policy, not an inferred business rule.** Change it to your
+own limit before using real store data. Set it to `"0"` to disable discounts.
+The limit applies to each item; there are no quantity discounts. The customer
+cannot set this value through the negotiation tool. Sales does not send its
+private quote state or pricing tool responses directly to the customer; it
+communicates the authorized quote in its public reply.
+
+Example for P002, listed at $149.99:
+
+1. Sales reads the catalog and quotes $149.99 with its listed sizes.
+2. Customer offers $120 for size M.
+3. The tool calculates a $135.00 counteroffer under the 10% policy.
+4. Customer may accept the counteroffer, make another offer, or walk away.
+
+Money uses decimal arithmetic. The minimum price rounds upward to the cent so
+the discount never exceeds the limit; an above-list offer is capped at the list
+price. Invalid offers, unlisted sizes, or unavailable policy data do not produce
+an authorized quote. Tax and shipping are unknown. The latest quote and offer
+history are saved in session state and reset for a new scenario.
+
+The tool enforces its calculated prices; model-written dialogue is still
+generated text and should be evaluated against tool results. Catalog lookup,
+negotiation, and context separation were tested offline, without paid API calls.
+
+### What algorithm controls the conversation?
+
+The application combines model-generated dialogue with deterministic pricing
+and stopping rules:
+
+| Layer | Current implementation |
+| --- | --- |
+| Dialogue and product questions | Gemini and GPT generate each reply from their own role context and public conversation; sales is instructed to call the catalog tools |
+| Customer offers | GPT chooses whether to bargain and what to offer based on its persona, budget, and dialogue |
+| Price authorization | Python checks the offer against the catalog price and configured discount limit |
+| Purchase decision | GPT generates BUY, DEFER, or DECLINE with a reason; no numerical satisfaction score is calculated |
+| Conversation completion | Python stops when both latest decisions match or both give recognized short farewells |
+
+The pricing calculation in [my_agent/product_tools.py](my_agent/product_tools.py)
+is:
+
+```text
+minimum_price = round_up_to_cent(list_price * (1 - max_discount_percent / 100))
+
+if customer_offer >= minimum_price:
+    authorized_price = min(customer_offer, list_price)
+    result = accepted
+else:
+    authorized_price = minimum_price
+    result = counteroffer
+```
+
+The present tool immediately counters a low offer with the minimum allowed
+price. Repeating that same low offer does not produce additional discounts.
+There is no gradual concession schedule, calculated willingness to pay, or
+structured objection-resolution score. Offer history is recorded, but it does
+not change the price calculation. The LLM determines the wording and whether
+to continue discussing the offer.
+
+Negotiation is optional: a customer can accept list price, ask questions,
+negotiate, request another product, defer, or decline. Missing materials,
+quality evidence, or return terms may still cause a decline even when the
+price is acceptable. The current catalog does not contain these details, and
+the model must not manufacture them. Matching decision labels establishes
+agreement for the loop; it does not independently prove customer requirements
+were satisfied.
+
+Potential future improvements include explicit stages for needs discovery,
+product fit, evidence, objections, negotiation, and confirmation; persistent
+tracking of resolved concerns; and controlled incremental concessions within
+the same price floor. These are future improvements, not implemented features.
 
 ## 7. Understand independence and stopping
 
@@ -199,8 +301,10 @@ claims. Product marketing is not medical evidence.
 ```
 
 Tests mock both model providers and make no paid API calls. They cover model
-assignment, context separation, shared public dialogue, stopping on matching
-decisions and farewells, disagreement, and reset on new input. They do not
+assignment, context separation, real catalog tool execution with mocked model
+calls, negotiation boundaries, invalid inputs, catalog/policy changes, shared
+public dialogue, stopping on matching decisions and farewells, disagreement,
+and reset on new input. They do not
 establish live account access or validate persuasiveness or medical accuracy.
 
 ## 10. Rename the GitHub repository

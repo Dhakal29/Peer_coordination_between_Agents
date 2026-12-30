@@ -27,6 +27,70 @@ def scenario_brief(product):
 
 
 class CollaborationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_real_catalog_tools_and_negotiation_survive_context_filter(self):
+        runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
+        self.addAsyncCleanup(runner.close)
+        session = await runner.session_service.create_session(app_name='my_agent', user_id='test')
+        calls = []
+        results = {}
+
+        async def fake_generate(model, llm_request, stream=False):
+            index = len(calls)
+            self.assertLess(index, 9, 'Conversation did not finish after agreement')
+            calls.append(model.model)
+            for content in llm_request.contents:
+                for part in content.parts or []:
+                    if part.function_response:
+                        results[part.function_response.name] = part.function_response.response
+            if index == 0:
+                text = scenario_brief('P002 jacket')
+            elif index == 1:
+                yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
+                    function_call=types.FunctionCall(name='search_products', args={'query': 'jacket'})
+                )]))
+                return
+            elif index == 2:
+                self.assertEqual(results['search_products']['status'], 'ok')
+                yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
+                    function_call=types.FunctionCall(name='get_product_details', args={'product_id': 'P002'})
+                )]))
+                return
+            elif index == 3:
+                self.assertEqual(results['get_product_details']['product']['price_usd'], '149.99')
+                text = 'Sales: The Wool Jacket is $149.99 and size M is listed.'
+            elif index == 4:
+                self.assertNotIn('evaluate_price_offer', llm_request.tools_dict)
+                text = 'Customer: Would you accept $120 for size M?'
+            elif index == 5:
+                yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
+                    function_call=types.FunctionCall(name='evaluate_price_offer', args={
+                        'product_id': 'P002', 'offered_price_usd': '120.00', 'size': 'M',
+                    })
+                )]))
+                return
+            elif index == 6:
+                self.assertEqual(results['evaluate_price_offer']['status'], 'counteroffer')
+                self.assertEqual(results['evaluate_price_offer']['quoted_price_usd'], '135.00')
+                text = 'Sales: I can offer $135.00 for size M, excluding unknown tax and shipping.'
+            elif index == 7:
+                self.assertNotIn('latest_quote', str(llm_request.config.system_instruction))
+                text = 'Customer: I accept that simulated quote.\nDecision: BUY'
+            else:
+                text = 'Sales: Agreed on the simulated quote.\nDecision: BUY'
+            yield LlmResponse(content=types.Content(role='model', parts=[types.Part(text=text)]))
+
+        with patch.object(Gemini, 'generate_content_async', fake_generate), patch.object(LiteLlm, 'generate_content_async', fake_generate):
+            async for _ in runner.run_async(
+                user_id='test', session_id=session.id,
+                new_message=types.Content(role='user', parts=[types.Part(text='Negotiate a jacket.')]),
+            ):
+                pass
+        self.assertEqual(len(calls), 9)
+        saved = await runner.session_service.get_session(app_name='my_agent', user_id='test', session_id=session.id)
+        self.assertEqual(saved.state['latest_sales_quote']['quoted_price_usd'], '135.00')
+        self.assertEqual(saved.state['conversation_outcome'], 'BUY')
+        self.assertEqual(len(saved.state['public_dialogue']), 5)
+
     def test_customer_uses_openai_and_sales_uses_gemini(self):
         self.assertIsInstance(customer_agent.model, LiteLlm)
         self.assertEqual(customer_agent.model.model, 'openai/gpt-6.2-sol')

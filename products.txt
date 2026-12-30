@@ -1,0 +1,13 @@
+product_id,product_name,category,price_usd,available_sizes
+P001,Cotton T-Shirt,Clothing,19.99,"XS,S,M,L,XL"
+P002,Wool Jacket,Jacket,149.99,"S,M,L,XL,XXL"
+P003,Rain Jacket,Jacket,79.99,"XS,S,M,L,XL"
+P004,Cotton Socks,Socks,5.99,"S,M,L"
+P005,Wool Socks,Socks,12.99,"S,M,L"
+P006,Running Shoes,Shoes,89.99,"US 7,US 8,US 9,US 10,US 11"
+P007,Leather Boots,Shoes,129.99,"US 7,US 8,US 9,US 10,US 11"
+P008,Denim Jeans,Clothing,49.99,"W28,W30,W32,W34,W36"
+P009,Pullover Hoodie,Clothing,39.99,"S,M,L,XL,XXL"
+P010,Wool Sweater,Clothing,69.99,"XS,S,M,L,XL"
+P011,Cotton Shorts,Clothing,24.99,"S,M,L,XL"
+P012,Winter Gloves,Accessories,19.99,"S,M,L"

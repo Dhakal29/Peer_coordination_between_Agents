@@ -1,0 +1,4 @@
+{
+  "description": "Fictional testing policy. Maximum discount is 10% off the catalog price per item. No quantity discounts, tax, shipping, or real orders are modeled.",
+  "max_discount_percent": "10"
+}
