@@ -33,8 +33,6 @@ cd peer-collaboration-between-agents
 ```
 
 If you already have the repository locally, open that directory instead.
-The clone URL above uses the existing repository name; see the rename section
-below for the requested new name.
 
 ## 3. Create an isolated Python environment
 
@@ -306,27 +304,3 @@ calls, negotiation boundaries, invalid inputs, catalog/policy changes, shared
 public dialogue, stopping on matching decisions and farewells, disagreement,
 and reset on new input. They do not
 establish live account access or validate persuasiveness or medical accuracy.
-
-## 10. Rename the GitHub repository
-
-Requested repository name: **peer-collaboration-between-agents**.
-Changing this README title does not rename the repository on GitHub.
-
-1. Open the [current repository settings](https://github.com/Dhakal29/Project_with_Google_ADK/settings).
-2. Under **General**, find **Repository name**.
-3. Enter `peer-collaboration-between-agents` and click **Rename**.
-4. After the rename succeeds, update your local Git remote:
-
-   ```bash
-   git remote set-url origin git@github.com:Dhakal29/peer-collaboration-between-agents.git
-   git remote -v
-   ```
-
-5. Future clones can use:
-
-   ```bash
-   git clone https://github.com/Dhakal29/peer-collaboration-between-agents.git
-   ```
-
-GitHub redirects the old repository URL after a rename, but recommends updating
-local remote URLs. See [GitHub's repository rename instructions](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository).
