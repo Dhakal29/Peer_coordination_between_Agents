@@ -6,6 +6,7 @@ from google.adk.models.google_llm import Gemini
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import InMemoryRunner
+from google.adk.agents.run_config import RunConfig
 from google.genai import types
 
 from my_agent.agent import customer_agent, sales_agent, coordinator_agent, is_farewell, root_agent
@@ -21,12 +22,44 @@ def scenario_brief(product):
             'urgency': 'none',
             'trust_level': 'low',
             'purchase_requirements': ['Evidence of quality'],
+            'preferences': [],
         },
         'sales_objective': 'PRIVATE_SELLER_OBJECTIVE',
     })
 
 
 class CollaborationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_more_than_151_messages_without_runtime_call_limit(self):
+        runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
+        self.addAsyncCleanup(runner.close)
+        session = await runner.session_service.create_session(app_name='my_agent', user_id='test')
+        calls = []
+
+        async def fake_generate(model, llm_request, stream=False):
+            index = len(calls)
+            self.assertLessEqual(index, 154, 'Did not stop at mutual agreement')
+            calls.append(index)
+            if index == 0:
+                text = scenario_brief('jacket')
+            else:
+                speaker = 'Sales' if index % 2 else 'Customer'
+                text = f'{speaker}: Public message {index}.'
+                if index >= 153:
+                    text += '\nDecision: BUY'
+            yield LlmResponse(content=types.Content(role='model', parts=[types.Part(text=text)]))
+
+        with patch.object(Gemini, 'generate_content_async', fake_generate), patch.object(LiteLlm, 'generate_content_async', fake_generate), patch('logging.Logger.warning'):
+            async for _ in runner.run_async(
+                user_id='test', session_id=session.id,
+                new_message=types.Content(role='user', parts=[types.Part(text='Discuss a jacket.')]),
+                run_config=RunConfig(max_llm_calls=0),
+            ):
+                pass
+        self.assertEqual(len(calls), 155)
+        saved = await runner.session_service.get_session(app_name='my_agent', user_id='test', session_id=session.id)
+        self.assertEqual(len(saved.state['public_dialogue']), 154)
+        self.assertTrue(saved.state['conversation_complete'])
+
     async def test_real_catalog_tools_and_negotiation_survive_context_filter(self):
         runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
         self.addAsyncCleanup(runner.close)
