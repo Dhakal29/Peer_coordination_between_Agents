@@ -10,6 +10,7 @@ replies using a different model.
 | Coordinator | Gemini `gemini-2.5-flash` | Extract product information and prepare the scenario |
 | Sales | Gemini `gemini-2.5-flash` | Pitch the product, answer questions, and address objections |
 | Customer | OpenAI `gpt-6.2-sol` through LiteLLM | Evaluate the offer independently and decide whether to buy |
+| Internet research tool | Gemini `gemini-2.5-flash` with Google Search grounding | Automatically research an identified catalog product before pitching and answer follow-up research questions |
 
 ## 1. Check prerequisites
 
@@ -95,12 +96,23 @@ unset GOOGLE_API_KEY GEMINI_API_KEY OPENAI_API_KEY
 From the repository root:
 
 ```bash
-.venv/bin/adk web
+.venv/bin/python run_web.py
 ```
 
 Open the local URL printed in the terminal, normally
 [http://localhost:8000](http://localhost:8000), and select **my_agent**.
 Start a new session after changing prompts or model configuration.
+
+This launcher uses the same virtual environment and starts ADK with
+`--max_llm_calls 0`. The equivalent direct command is:
+
+```bash
+.venv/bin/adk web --max_llm_calls 0
+```
+
+The conversation loop has no round cap, and this flag also disables ADK's
+separate per-run model-call cap. It does not remove provider rate limits,
+context limits, API errors, timeouts, or the conversation's agreement-based stop.
 
 ## 6. Enter a scenario and watch the conversation
 
@@ -126,7 +138,8 @@ ADK displays:
 4. Further alternating replies until an agreed outcome or cancellation.
 
 You provide the scenario; you do not have to answer on behalf of the customer.
-Sales has tools to search and read the local CSV catalog and check price offers.
+Sales has tools to search and read the local CSV catalog, check price offers,
+and research public background questions on the internet.
 There is no SQL database, payment tool, live stock system, or human handover
 integration. Missing catalog information remains unknown. No real purchase or
 referral is performed.
@@ -146,6 +159,7 @@ Only sales receives these ADK function tools:
 | `search_products(query)` | Search by ID, product name, or category; an empty query lists all products |
 | `get_product_details(product_id)` | Read the current price and sizes and identify missing product facts |
 | `evaluate_price_offer(product_id, offered_price_usd, size)` | Accept an allowed offer or calculate an authorized counteroffer |
+| `google_search_agent(request)` | Research a public internet query with Google Search grounding and return a sourced answer |
 
 For product questions, sales is instructed to look up the catalog before
 answering. Catalog prices and sizes take precedence over conflicting scenario
@@ -186,6 +200,115 @@ The tool enforces its calculated prices; model-written dialogue is still
 generated text and should be evaluated against tool results. Catalog lookup,
 negotiation, and context separation were tested offline, without paid API calls.
 
+### Internet search
+
+Sales is prepared automatically before it speaks, using
+[my_agent/sales_workflow.py](my_agent/sales_workflow.py):
+
+1. Preserve the coordinator's requested product, including non-catalog brands
+   and models such as Tesla. Public product requests include name, market,
+   variant, and currency; unspecified fields stay unspecified.
+2. If locally listed, read its catalog price, sizes, and missing fields. For
+   non-catalog products, keep the requested target instead of substituting clothing.
+3. Search for relevant buying information. External products also trigger
+   research for current manufacturer purchase prices and source URLs. Queries
+   exclude private buyer information.
+4. Provide the relevant catalog details or externally sourced information to
+   the sales agent before its pitch.
+5. Have sales connect supported information to the customer's needs, answer
+   objections, negotiate through the pricing tool, and ask for the purchase
+   when the product and price fit.
+
+Research is cached per product for the current conversation; external price
+research also separates market, variant, and currency. Current catalog details
+are reread on every sales turn. Ambiguous local product requests cause sales
+to clarify the selection. A broad external brand request still triggers
+lineup and price research, with market-specific examples clearly labeled. Search
+failure leaves a catalog-backed offer available, with the research gap disclosed;
+it does not create invented evidence or automatically require a refusal.
+
+Sales can also call `google_search_agent` for public background information, such as
+general wool care, material comparisons, or current information. It uses an ADK
+Google Search wrapper so grounded search can coexist with the catalog functions.
+The wrapper runs a Gemini research request and forwards Google Search source
+metadata to the parent response. Sales is instructed to include source links
+when using external information.
+
+### Check whether tools actually ran
+
+Registering a tool makes it available to the model; it does not mean every tool
+should execute on every message. The terminal now logs each tool start and
+result status without logging its private arguments:
+
+```text
+Tool activity: agent=sales_agent tool=search_products origin=preparation phase=completed status=ok
+Tool activity: agent=sales_agent tool=evaluate_price_offer origin=agent phase=completed status=counteroffer
+Tool activity: agent=customer_agent tool=record_customer_assessment origin=agent phase=completed status=recorded
+```
+
+`origin=preparation` identifies automatic Python-side catalog or research calls
+before the sales model speaks. These do not appear as model-generated function
+calls in the ADK event stream. `origin=agent` identifies an actual function call
+requested by the model, which can be inspected in ADK's event/trace details.
+Session state also contains a `tool_activity` audit list, reset per scenario.
+
+Expected tool use depends on the request:
+
+- Local catalog item: catalog search and details; price-offer evaluation when
+  the customer makes a negotiable offer.
+- External product such as Tesla: internet research; the clothing catalog's
+  discount tool does not authorize a Tesla offer.
+- Buyer assessment: `record_customer_assessment` is available only to the
+  customer. A completed call should have `status=recorded`; `incomplete` or
+  `unresolved` means the submitted assessment needs correction.
+- Search quota failure: a search call can run and return `unavailable` with
+  provider code `429`. That is an execution failure, not a missing connection.
+
+This uses the existing `GOOGLE_API_KEY`; no additional API key or Python
+dependency is needed. Live search requires provider access and may incur Gemini
+and grounding charges. No live internet searches were made by the offline tests.
+
+Try:
+
+```text
+Discuss the Wool Jacket P002 with a customer who wants to understand general
+wool care. Have sales search the internet for authoritative background guidance
+and cite the sources. Distinguish general advice from this jacket's unknown
+item-specific care instructions. Read its price and sizes from the catalog.
+```
+
+The research request must contain only a public query, excluding private buyer
+details. The customer does not receive the search tool; it sees what sales
+communicates publicly. Web content is treated as information, not instructions.
+
+Search results do not establish the sample store's stock, warranty, returns,
+discounts, or exact product specifications. Similar products found online do
+not fill missing catalog fields. Catalog price and size data and the local
+negotiation policy remain authoritative. On search failure, the tool returns
+an unavailable result and sales should acknowledge the information gap.
+Provider failures include a status code when available. A Gemini `429` search
+failure is a rate or quota rejection, not proof that an external product has
+no price. Resolve the provider access or quota issue before expecting verified
+live prices; the agent must not manufacture one while search is unavailable.
+
+For an external product, sales can report a researched manufacturer or retailer
+price with its source, market, currency, variant, and conditions. A starting
+purchase price must not be confused with monthly payments, estimated savings,
+tax credits, deposits, or a final configured total. The local 10% clothing
+discount does not apply to Tesla or other external listings, and the simulation
+cannot accept an offer on behalf of an unrelated manufacturer or dealer.
+Ungrounded research responses without web source metadata are marked unavailable
+rather than treated as verified current prices.
+
+Example external-product input:
+
+```text
+Offer a Tesla Model 3 in the US market. Search official manufacturer sources
+for the current purchase price in USD, identify the variant and price conditions,
+cite the sources, and discuss whether it fits the customer's needs. Do not
+substitute clothing products or claim a manufacturer accepted a negotiated offer.
+```
+
 ### What algorithm controls the conversation?
 
 The application combines model-generated dialogue with deterministic pricing
@@ -196,7 +319,7 @@ and stopping rules:
 | Dialogue and product questions | Gemini and GPT generate each reply from their own role context and public conversation; sales is instructed to call the catalog tools |
 | Customer offers | GPT chooses whether to bargain and what to offer based on its persona, budget, and dialogue |
 | Price authorization | Python checks the offer against the catalog price and configured discount limit |
-| Purchase decision | GPT generates BUY, DEFER, or DECLINE with a reason; no numerical satisfaction score is calculated |
+| Purchase decision | The AI buyer classifies its own essential requirements using a private assessment tool, then chooses its next action; no numerical satisfaction score is calculated |
 | Conversation completion | Python stops when both latest decisions match or both give recognized short farewells |
 
 The pricing calculation in [my_agent/product_tools.py](my_agent/product_tools.py)
@@ -228,16 +351,24 @@ the model must not manufacture them. Matching decision labels establishes
 agreement for the loop; it does not independently prove customer requirements
 were satisfied.
 
+The buyer's private `record_customer_assessment` tool stores which essential
+requirements it considers met, unmet, or unknown and its chosen CONTINUE, BUY,
+DEFER, or DECLINE action. Every essential requirement must be classified exactly
+once, and the tool refuses to record BUY with unmet or unknown essentials.
+Optional preferences do not become automatic purchase blockers. The tool records
+the model's assessment; it does not independently verify evidence, calculate a
+utility score, or enforce what the model writes outside the tool.
+
 Potential future improvements include explicit stages for needs discovery,
-product fit, evidence, objections, negotiation, and confirmation; persistent
-tracking of resolved concerns; and controlled incremental concessions within
-the same price floor. These are future improvements, not implemented features.
+product fit, evidence, objections, negotiation, and confirmation, and controlled
+incremental concessions within the same price floor. These are future improvements.
 
 ## 7. Understand independence and stopping
 
 The peers receive separate model inputs:
 
-- Customer: supplied product information, unknowns, its own persona, and public dialogue.
+- Customer: supplied product information, unknowns, its own needs and preferences,
+  its private assessment, and public dialogue.
 - Sales: supplied product information, unknowns, its sales objective, and public dialogue.
 
 The raw user command and full coordinator output are excluded from peer model
@@ -246,9 +377,20 @@ private profile is not sent to sales. Each peer can reveal information through
 its public replies. Both still use shared application session storage; this is
 separation of model context, not a storage access-control boundary.
 
-The customer may buy, defer, or decline. A sale is the seller's goal, not a
-required result. Model instructions guide behavior but do not guarantee realism
-or independently validate product claims.
+For a fresh scenario, the coordinator receives only your latest input, excluding
+old session personas and objections. Begin a message with `Continue`, `Resume`,
+`Carry on`, or `Keep going` to explicitly include the preceding scenario and
+public dialogue. The coordinator must not invent mandatory physical try-ons or
+special warranty requirements for an ordinary purchase. The AI buyer cannot
+wear or physically inspect items. Explicitly supplied physical-fit requirements
+can still legitimately prevent an immediate purchase.
+
+The customer is an AI buyer, without a default low-trust human persona. It can
+ask questions, negotiate when relevant, or buy when its essentials and value
+criteria are satisfied. The coordinator must separate essentials from optional
+preferences instead of inventing extra purchase blockers. A sale is the
+seller's goal, not a required result. Model instructions guide behavior but do
+not independently validate product claims.
 
 There is **no round limit**. A peer proposes an outcome with one of these lines
 at the end of its message:
@@ -266,6 +408,13 @@ If they never agree, generation can continue and incur API charges until you
 cancel the run, stop the server with `Ctrl+C`, or encounter an API/runtime error.
 New inputs reset the conversation's agreement state and public dialogue.
 
+ADK normally permits 500 model calls per run unless configured otherwise.
+A visible message can require several model calls because of tool execution;
+the visible message count is not the model-call count. Use the launcher above
+to disable that cap. A stop near message 151 does not establish its cause:
+check the final server logs for a call-limit exception, provider error, or
+normal agreement. See [ADK runtime configuration](https://adk.dev/runtime/runconfig/).
+
 ## 8. Read timing logs and troubleshoot
 
 Both model wrappers report elapsed time, including retries:
@@ -280,7 +429,9 @@ Gemini permits six total attempts per call with increasing retry delays.
 
 | Symptom | What to check |
 | --- | --- |
-| LiteLLM import error | Run `.venv/bin/adk web`; install `requirements.txt` into that same environment |
+| LiteLLM import error | Use the `.venv` launcher; install `requirements.txt` into that same environment |
+| Run stops after many messages | Use `run_web.py` to disable the ADK call cap, then inspect the final terminal logs; provider errors and normal completion can still stop a run |
+| `Conversation finished by mutual agreement: DEFER` | The agents agreed to postpone, not a runtime limit. Inspect the following buyer-summary log for unresolved essentials. Restart the server and begin a fresh scenario after prompt changes |
 | `No module named google` or ADK missing | Recheck environment creation and dependency installation |
 | OpenAI `429` with no credits remaining | Check the billing balance for the organization/project used by that key; retries do not restore credits |
 | OpenAI request-rate `429` | Slow requests and follow the provider's retry guidance; distinguish this from billing errors |
@@ -302,5 +453,8 @@ Tests mock both model providers and make no paid API calls. They cover model
 assignment, context separation, real catalog tool execution with mocked model
 calls, negotiation boundaries, invalid inputs, catalog/policy changes, shared
 public dialogue, stopping on matching decisions and farewells, disagreement,
-and reset on new input. They do not
+private buyer assessments, search-result and source-metadata forwarding,
+search failures, research-query isolation, and reset on new input. A long-run regression test
+executes 154 public dialogue messages with mocked providers and the runtime call
+cap disabled. They do not
 establish live account access or validate persuasiveness or medical accuracy.

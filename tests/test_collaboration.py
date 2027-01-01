@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from google.adk.models.google_llm import Gemini
 from google.adk.models.lite_llm import LiteLlm
@@ -29,6 +29,69 @@ def scenario_brief(product):
 
 
 class CollaborationTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # These tests exercise peer orchestration; web research is tested separately.
+        search = patch('my_agent.agent.internet_search_tool.run_async', new=AsyncMock(
+            return_value='Offline generic product guidance.'
+        ))
+        search.start()
+        self.addCleanup(search.stop)
+
+    async def test_customer_can_record_private_assessment_and_choose_buy(self):
+        runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
+        self.addAsyncCleanup(runner.close)
+        session = await runner.session_service.create_session(app_name='my_agent', user_id='test')
+        calls = []
+
+        async def fake_generate(model, llm_request, stream=False):
+            index = len(calls)
+            self.assertLess(index, 5)
+            calls.append(index)
+            if index == 0:
+                brief = json.loads(scenario_brief('P002 jacket'))
+                brief['customer_profile']['purchase_requirements'] = ['Size M']
+                brief['customer_profile']['preferences'] = ['Gift wrapping']
+                text = json.dumps(brief)
+            elif index == 1:
+                self.assertEqual(set(llm_request.tools_dict), {
+                    'search_products', 'get_product_details', 'evaluate_price_offer', 'google_search_agent',
+                })
+                text = 'Sales: Size M is listed for this jacket.'
+            elif index == 2:
+                self.assertEqual(set(llm_request.tools_dict), {'record_customer_assessment'})
+                yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
+                    function_call=types.FunctionCall(name='record_customer_assessment', args={
+                        'product_id': 'P002', 'met_requirements': ['Size M'],
+                        'unmet_requirements': [], 'unknown_requirements': [],
+                        'decision': 'BUY', 'reason': 'The required size is listed.',
+                    })
+                )]))
+                return
+            elif index == 3:
+                responses = [p.function_response for c in llm_request.contents for p in c.parts or [] if p.function_response]
+                self.assertEqual(responses[-1].response['status'], 'recorded')
+                text = 'Customer: That meets my size requirement.\nDecision: BUY'
+            else:
+                self.assertNotIn('your_assessment', str(llm_request.config.system_instruction))
+                self.assertFalse(any(p.function_response and p.function_response.name == 'record_customer_assessment'
+                                     for c in llm_request.contents for p in c.parts or []))
+                text = 'Sales: Agreed.\nDecision: BUY'
+            yield LlmResponse(content=types.Content(role='model', parts=[types.Part(text=text)]))
+
+        with patch.object(Gemini, 'generate_content_async', fake_generate), patch.object(LiteLlm, 'generate_content_async', fake_generate):
+            async for _ in runner.run_async(
+                user_id='test', session_id=session.id,
+                new_message=types.Content(role='user', parts=[types.Part(text='Discuss a jacket.')]),
+            ):
+                pass
+        saved = await runner.session_service.get_session(app_name='my_agent', user_id='test', session_id=session.id)
+        self.assertEqual(saved.state['customer_assessment']['decision'], 'BUY')
+        self.assertEqual(saved.state['conversation_outcome'], 'BUY')
+        self.assertTrue(any(entry['agent'] == 'customer_agent'
+                            and entry['tool'] == 'record_customer_assessment'
+                            and entry['status'] == 'recorded'
+                            for entry in saved.state['tool_activity']))
+
     async def test_more_than_151_messages_without_runtime_call_limit(self):
         runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
         self.addAsyncCleanup(runner.close)
@@ -123,6 +186,16 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved.state['latest_sales_quote']['quoted_price_usd'], '135.00')
         self.assertEqual(saved.state['conversation_outcome'], 'BUY')
         self.assertEqual(len(saved.state['public_dialogue']), 5)
+        native_completed = {
+            entry['tool'] for entry in saved.state['tool_activity']
+            if entry['origin'] == 'agent' and entry['phase'] == 'completed'
+        }
+        self.assertTrue({'search_products', 'get_product_details', 'evaluate_price_offer'} <= native_completed)
+        prepared = {
+            entry['tool'] for entry in saved.state['tool_activity']
+            if entry['origin'] == 'preparation' and entry['phase'] == 'completed'
+        }
+        self.assertTrue({'search_products', 'get_product_details', 'google_search_agent'} <= prepared)
 
     def test_customer_uses_openai_and_sales_uses_gemini(self):
         self.assertIsInstance(customer_agent.model, LiteLlm)
@@ -213,6 +286,10 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
                 )
                 if index == 0:
                     self.assertIn(scenario, history)
+                    self.assertNotIn('PRIVATE_BUYER_CONTEXT', history)
+                    self.assertNotIn('PRIVATE_SELLER_OBJECTIVE', history)
+                    if scenario == 'phone':
+                        self.assertNotIn('laptop', history)
                     self.assertFalse((await runner.session_service.get_session(app_name='my_agent', user_id='test', session_id=session.id)).state['conversation_complete'])
                 else:
                     self.assertIn(f'Product: {scenario}', instructions)
