@@ -500,6 +500,19 @@ Both model wrappers report elapsed time, including retries:
 Model openai/gpt-6.2-sol completed: 3.250 seconds (3250 ms), including retries
 ```
 
+Both wrappers also log the visible LLM output before yielding the response:
+
+```text
+LLM output [gemini-2.5-flash]:
+Sales: The Wool Jacket is listed at $149.99.
+LLM tool request [openai/gpt-6.2-sol]: record_customer_assessment
+```
+
+Completed text is logged at INFO level; tool requests show their names without
+arguments. Internal thought parts and model metadata are excluded. Streaming
+fragments are skipped so the completed response is not logged twice. These
+logs can include the generated scenario and conversation text.
+
 Elapsed time is finish time minus start time; milliseconds equal seconds
 multiplied by 1,000. This measures each model call, not the entire conversation.
 Gemini permits six total attempts per call with increasing retry delays.

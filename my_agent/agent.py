@@ -16,6 +16,7 @@ from .internet_tools import create_internet_search_tool
 from .sales_workflow import prepare_sales_research
 from .tool_activity import log_tool_start, log_tool_result
 from .filesystem_tools import create_filesystem_toolset, DOCUMENTS_ROOT, FILESYSTEM_READ_TOOLS
+from .response_logging import log_llm_response
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ class TimedGemini(Gemini):
             async for response in super().generate_content_async(
                 llm_request, stream=stream
             ):
+                log_llm_response(self.model, response)
                 yield response
             outcome = 'completed'
         finally:
@@ -137,6 +139,7 @@ class TimedOpenAI(LiteLlm):
             async for response in super().generate_content_async(
                 llm_request, stream=stream
             ):
+                log_llm_response(self.model, response)
                 yield response
             outcome = 'completed'
         finally:
