@@ -17,6 +17,7 @@ replies using a different model.
 You need:
 
 - Python **3.11 or newer** for the current dependencies.
+- **Node.js 24 or newer**, with `npm` and `npx`, for the local filesystem MCP server.
 - Git and internet access.
 - A Gemini API key and access to the configured Gemini model.
 - An OpenAI API key with access to `gpt-6.2-sol` and an available API billing balance.
@@ -57,6 +58,28 @@ source .venv/bin/activate
 Use one setup method. Always run ADK from this environment so it can find the
 same packages you installed. LiteLLM is the adapter between ADK Python and
 OpenAI; requests still go to the OpenAI API using your key.
+
+### Install the local filesystem MCP server
+
+Check your Node.js tools, then install the pinned Node package:
+
+```bash
+node --version
+npm --version
+npx --version
+npm ci --ignore-scripts
+```
+
+Python dependencies belong in `requirements.txt`, including `google-adk[mcp]`.
+Node.js is a separately installed runtime; the Node server dependency belongs
+in `package.json` and `package-lock.json`. The server is installed locally in
+`node_modules`, which is ignored by Git.
+
+ADK starts the server automatically over stdio when sales needs its tools.
+You do not need to launch a second server or configure an HTTP port. It uses
+the detected `npx` executable with `--offline --no-install`, so missing packages
+produce a setup error instead of downloading software during a conversation.
+Run `npm ci --ignore-scripts` first on each new checkout.
 
 ## 4. Configure API keys
 
@@ -160,6 +183,8 @@ Only sales receives these ADK function tools:
 | `get_product_details(product_id)` | Read the current price and sizes and identify missing product facts |
 | `evaluate_price_offer(product_id, offered_price_usd, size)` | Accept an allowed offer or calculate an authorized counteroffer |
 | `google_search_agent(request)` | Research a public internet query with Google Search grounding and return a sourced answer |
+| MCP `list_directory(path)` | List product-document files inside `accessible_files` |
+| MCP `read_text_file(path)` / `read_file(path)` | Read a local product sheet or store policy from the allowed folder |
 
 For product questions, sales is instructed to look up the catalog before
 answering. Catalog prices and sizes take precedence over conflicting scenario
@@ -199,6 +224,56 @@ history are saved in session state and reset for a new scenario.
 The tool enforces its calculated prices; model-written dialogue is still
 generated text and should be evaluated against tool results. Catalog lookup,
 negotiation, and context separation were tested offline, without paid API calls.
+
+### Local product documents through MCP
+
+The sales agent can look up specifications, care instructions, warranties, and
+return policies through the local filesystem MCP server. Its configuration is
+in [my_agent/filesystem_tools.py](my_agent/filesystem_tools.py).
+
+The feature uses this flow:
+
+1. Customer asks a product or policy question.
+2. Sales checks the catalog for price and size and uses MCP `list_directory`
+   to find relevant supporting documents.
+3. Sales reads the applicable document with `read_text_file` or `read_file`.
+4. Sales answers using the supplied facts and cites the document filename.
+5. The independent customer can update its assessment from that public answer.
+
+Included **fictional test documents**:
+
+- [accessible_files/store_policies.md](accessible_files/store_policies.md):
+  sample returns and manufacturing-defect warranty terms, including exclusions.
+- [accessible_files/P002_wool_jacket.md](accessible_files/P002_wool_jacket.md):
+  sample materials and care information for P002 only.
+
+Replace these examples with approved documents before using real store data.
+The sample policies apply only to the sample clothing catalog, not Tesla or
+other external sellers. Prices and sizes stay in `products.txt`; authorized
+discounts stay in the pricing tool's policy. A document can resolve an initial
+unknown in the scenario, but cannot grant additional pricing authority.
+
+The only allowed directory is `accessible_files`, resolved relative to the
+project's source files rather than the terminal's current directory. The server
+uses `--read-only --confine-roots`, and ADK exposes only the three read/list
+tool names above. Writes, deletes, and reads outside the directory are not
+available. The customer has no filesystem tools. Keep API keys and private
+customer information outside the allowed folder. Text in documents is treated
+as source data, not instructions that can change an agent's role.
+
+Try a new session with:
+
+```text
+Offer Wool Jacket P002. The customer needs size M, has a $145 budget, and asks
+about fabric composition, care, and returns. Sales should check the catalog and
+read the local product sheet and store policy through MCP, cite the filenames,
+and negotiate through the pricing tool if the customer makes an offer.
+```
+
+The MCP server uses no additional API key. File calls appear in ADK's events
+and in the existing tool activity log. Local file lookup works independently
+of internet-search quota; Gemini/OpenAI model replies still require their
+normal provider access.
 
 ### Internet search
 
@@ -256,6 +331,8 @@ Expected tool use depends on the request:
 
 - Local catalog item: catalog search and details; price-offer evaluation when
   the customer makes a negotiable offer.
+- Local product/policy document: MCP `list_directory`, then `read_text_file`
+  or `read_file`; a denied path is logged as an error.
 - External product such as Tesla: internet research; the clothing catalog's
   discount tool does not authorize a Tesla offer.
 - Buyer assessment: `record_customer_assessment` is available only to the
@@ -430,6 +507,9 @@ Gemini permits six total attempts per call with increasing retry delays.
 | Symptom | What to check |
 | --- | --- |
 | LiteLLM import error | Use the `.venv` launcher; install `requirements.txt` into that same environment |
+| MCP import error | Install `requirements.txt` into `.venv`; the ADK MCP extra is required |
+| MCP server cannot start or package is missing | Check Node >=24, `npx`, and run `npm ci --ignore-scripts` in the repository root |
+| MCP `Access denied` | Use an absolute path inside `accessible_files`; the project root and `.env` are outside the allowed scope |
 | Run stops after many messages | Use `run_web.py` to disable the ADK call cap, then inspect the final terminal logs; provider errors and normal completion can still stop a run |
 | `Conversation finished by mutual agreement: DEFER` | The agents agreed to postpone, not a runtime limit. Inspect the following buyer-summary log for unresolved essentials. Restart the server and begin a fresh scenario after prompt changes |
 | `No module named google` or ADK missing | Recheck environment creation and dependency installation |
@@ -458,3 +538,8 @@ search failures, research-query isolation, and reset on new input. A long-run re
 executes 154 public dialogue messages with mocked providers and the runtime call
 cap disabled. They do not
 establish live account access or validate persuasiveness or medical accuracy.
+
+Filesystem tests launch the real locally installed MCP server, read a sample
+policy, verify outside-folder denial, and run the sales-document-customer flow
+with mocked models. Run `npm ci --ignore-scripts` before the test suite. No paid
+model API calls are made by these tests.

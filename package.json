@@ -1,0 +1,15 @@
+{
+  "name": "peer-collaboration-between-agents",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local filesystem MCP server for product documents used by the ADK sales agent",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "mcp:filesystem": "mcp-server-filesystem --read-only --confine-roots ./accessible_files"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "3.0.0"
+  }
+}

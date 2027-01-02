@@ -26,6 +26,10 @@ def log_tool_start(tool, args, tool_context):
 
 def log_tool_result(tool, args, tool_context, tool_response):
     status = tool_response.get('status', 'completed') if isinstance(tool_response, dict) else 'completed'
+    if isinstance(tool_response, dict) and (
+        tool_response.get('isError') or tool_response.get('is_error') or tool_response.get('error')
+    ):
+        status = 'error'
     record_activity(tool_context, tool.name, 'completed', status=status)
 
 

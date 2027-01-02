@@ -15,6 +15,11 @@ from my_agent.internet_tools import require_grounded_sources
 
 
 class InternetSearchTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        filesystem = patch('my_agent.agent.filesystem_toolset.get_tools', new=AsyncMock(return_value=[]))
+        filesystem.start()
+        self.addCleanup(filesystem.stop)
+
     async def test_external_tesla_request_reaches_sales_with_sourced_price(self):
         runner = InMemoryRunner(agent=root_agent, app_name='my_agent')
         self.addAsyncCleanup(runner.close)

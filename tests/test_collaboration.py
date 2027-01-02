@@ -36,6 +36,9 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         ))
         search.start()
         self.addCleanup(search.stop)
+        filesystem = patch('my_agent.agent.filesystem_toolset.get_tools', new=AsyncMock(return_value=[]))
+        filesystem.start()
+        self.addCleanup(filesystem.stop)
 
     async def test_customer_can_record_private_assessment_and_choose_buy(self):
         runner = InMemoryRunner(agent=root_agent, app_name='my_agent')

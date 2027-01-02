@@ -5,6 +5,13 @@ from my_agent.tool_activity import log_tool_start, log_tool_result
 
 
 class ToolActivityTest(unittest.TestCase):
+    def test_mcp_error_response_is_reported_as_error(self):
+        context = SimpleNamespace(state={}, agent_name='sales_agent')
+        log_tool_result(SimpleNamespace(name='read_text_file'), {}, context, {
+            'isError': True, 'content': [{'text': 'Access denied'}],
+        })
+        self.assertEqual(context.state['tool_activity'][-1]['status'], 'error')
+
     def test_activity_reports_status_without_exposing_private_arguments(self):
         context = SimpleNamespace(state={}, agent_name='customer_agent')
         tool = SimpleNamespace(name='record_customer_assessment')
